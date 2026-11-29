@@ -1799,8 +1799,10 @@ def _resolve_git_repo_url(url, prefer_root=None):
 
 @functools.lru_cache(maxsize=256)
 def _git_ref_kind(repo, ref):
-    """判定 ref 的类型：'branch' | 'tag' | 'commit' | ''（本地不存在）。
-    检查本地分支、origin/* 远端跟踪分支、标签及具体提交 hash。"""
+    """判定 ref 的类型：'branch' | 'tag' | 'commit' | ''。
+    先查本地（refs/heads、origin/*、refs/tags、本地提交），本地没有时再以远端为准：
+    - 形如 7~40 位十六进制提交 hash → 直接按 'commit' 处理（取文件时走只读远端裸缓存）
+    - 其他名字 → git ls-remote --heads/--tags origin <ref> 查远端分支/标签。"""
     if not ref:
         return ""
     resolved = ""
@@ -1808,25 +1810,236 @@ def _git_ref_kind(repo, ref):
         if git_run(repo, "rev-parse", "--verify", "--quiet", name + "^{commit}") is not None:
             resolved = name
             break
-    if not resolved:
-        return ""
-    local_branches = set(git_branches(repo))
-    if ref in local_branches:
-        return "branch"
-    rem_out = git_run(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin")
-    rem_branches = {b[len("origin/"):] for b in (rem_out or "").splitlines() if b.startswith("origin/")}
-    if ref in rem_branches:
-        return "branch"
-    tag_out = git_run(repo, "for-each-ref", "--format=%(refname:short)", "refs/tags")
-    tags = set((tag_out or "").splitlines())
-    if ref in tags:
-        return "tag"
-    return "commit"
+    if resolved:
+        local_branches = set(git_branches(repo))
+        if ref in local_branches:
+            return "branch"
+        rem_out = git_run(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin")
+        rem_branches = {b[len("origin/"):] for b in (rem_out or "").splitlines() if b.startswith("origin/")}
+        if ref in rem_branches:
+            return "branch"
+        tag_out = git_run(repo, "for-each-ref", "--format=%(refname:short)", "refs/tags")
+        tags = set((tag_out or "").splitlines())
+        if ref in tags:
+            return "tag"
+        return "commit"
+    if re.match(r"^[0-9a-f]{7,40}$", ref, re.I):
+        return "commit"
+    # 本地没有该分支/标签：询问 origin（不修改用户本地仓库）
+    if _valid_rev(ref):
+        code_h, out_h, _ = git_run_ex(repo, "ls-remote", "--heads", "origin", ref, timeout=12)
+        if code_h == 0 and out_h.strip():
+            return "branch"
+        code_t, out_t, _ = git_run_ex(repo, "ls-remote", "--tags", "origin", ref, timeout=12)
+        if code_t == 0 and out_t.strip():
+            return "tag"
+    return ""
 
 
 def _git_ref_exists(repo, ref):
-    """兼容旧调用：返回 ref 在本地是否存在。"""
+    """兼容旧调用：返回 ref 是否存在（本地或远端）。"""
     return bool(_git_ref_kind(repo, ref))
+
+
+# ---------- 远端只读裸缓存（绝不向用户本地 clone 执行 git fetch，避免写入 .git/shallow） ----------
+_REMOTE_CACHE_LOCK = threading.Lock()
+
+
+def _remote_cache_root():
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "mdreader-remote-cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _git_origin_url(repo):
+    out = git_run(repo, "config", "--get", "remote.origin.url")
+    return out.strip() if out else ""
+
+
+def _parse_origin_parts(url):
+    """解析 git origin URL → {host, project_path, scheme, auth}；无法解析返回 None。"""
+    u = (url or "").strip()
+    if not u:
+        return None
+    m = re.match(r"^(https?)://(?:([^/@]+)@)?([^/:]+(?::\d+)?)/(.+?)(?:\.git)?/?$", u, re.I)
+    if m:
+        return {"scheme": m.group(1).lower(), "auth": m.group(2) or "",
+                "host": m.group(3).lower(), "project_path": m.group(4).strip("/")}
+    m = re.match(r"^git@([^:]+):(.+?)(?:\.git)?/?$", u)
+    if m:
+        return {"scheme": "ssh", "auth": "git", "host": m.group(1).lower(),
+                "project_path": m.group(2).strip("/")}
+    return None
+
+
+def _ensure_remote_bare_fetch(origin_url, rev):
+    """在系统临时目录下的独立裸仓库中浅拉取指定 rev，返回 (bare_dir, fetch_head_sha) 或 (None, None)。
+    关键约束：只操作临时裸仓库，绝不触碰用户本地工作区仓库。"""
+    if not origin_url or not rev or not _valid_rev(rev):
+        return None, None
+    key = hashlib.sha256(origin_url.encode("utf-8")).hexdigest()[:16]
+    bare_dir = os.path.join(_remote_cache_root(), key + ".git")
+    with _REMOTE_CACHE_LOCK:
+        if not os.path.isdir(os.path.join(bare_dir, "objects")):
+            os.makedirs(bare_dir, exist_ok=True)
+            code, _, _ = git_run_ex(bare_dir, "init", "--bare", timeout=15)
+            if code != 0:
+                return None, None
+            git_run_ex(bare_dir, "remote", "add", "origin", origin_url, timeout=10)
+        # 若对象已在缓存裸仓中，直接复用
+        if git_run(bare_dir, "rev-parse", "--verify", "--quiet", rev + "^{commit}") is not None:
+            sha = (git_run(bare_dir, "rev-parse", rev + "^{commit}") or "").strip()
+            return bare_dir, sha or rev
+        code, _, _ = git_run_ex(bare_dir, "fetch", "--depth", "1", "origin", rev, timeout=35)
+        if code != 0:
+            # 某些服务器要求完整 refspec
+            code, _, _ = git_run_ex(bare_dir, "fetch", "--depth", "1", "origin",
+                                    "refs/heads/" + rev, timeout=35)
+        if code != 0:
+            return None, None
+        sha = (git_run(bare_dir, "rev-parse", "FETCH_HEAD") or "").strip()
+        if not sha:
+            return None, None
+        return bare_dir, sha
+
+
+def _remote_read_file(repo, rev, rel_path):
+    """当本地仓库没有 rev 对象时，经独立临时裸仓读取文件内容（不修改 repo）。"""
+    origin_url = _git_origin_url(repo)
+    bare_dir, sha = _ensure_remote_bare_fetch(origin_url, rev)
+    if not bare_dir or not sha:
+        return None, None
+    content = git_show_file(bare_dir, sha, rel_path)
+    meta = git_commit_meta(bare_dir, sha)
+    return content, meta
+
+
+def _remote_read_diff(repo, rev, rel_path):
+    """当本地仓库没有 rev 对象时，经独立临时裸仓读取提交元信息与 diff（浅拉无父提交时 hunks 为空）。"""
+    origin_url = _git_origin_url(repo)
+    bare_dir, sha = _ensure_remote_bare_fetch(origin_url, rev)
+    if not bare_dir or not sha:
+        return None, None
+    meta = git_commit_meta(bare_dir, sha)
+    hunks = git_file_diff(bare_dir, sha, rel_path) or []
+    return hunks, meta
+
+
+def _parse_remote_blob_url(url):
+    """解析完整仓库 blob URL → {host, project_path, project, tail, line}。"""
+    if not url:
+        return None
+    m = re.match(r"^https?://([^/]+)/(.+)$", url.strip(), re.I)
+    if not m:
+        return None
+    host = m.group(1).lower()
+    rest = m.group(2)
+    line = None
+    lm = re.search(r"#L(\d+)", rest)
+    if lm:
+        line = int(lm.group(1))
+        rest = rest[:lm.start()]
+    for marker in _GIT_BLOB_MARKERS:
+        i = rest.find(marker)
+        if i < 0:
+            continue
+        head = rest[:i].strip("/")
+        tail = rest[i + len(marker):].strip("/")
+        segs = [s for s in head.split("/") if s]
+        if not segs or not tail:
+            return None
+        return {"host": host, "project_path": head, "project": segs[-1], "tail": tail, "line": line}
+    return None
+
+
+def _split_ref_and_file(tail, known_refs):
+    """把 <ref>/<file> 拆成 (ref, file)：优先匹配最长已知分支/标签，否则 40/7+ 位提交 hash。"""
+    segs = [s for s in (tail or "").split("/") if s]
+    if len(segs) < 2:
+        return None, None
+    if re.match(r"^[0-9a-f]{7,40}$", segs[0], re.I):
+        return segs[0], "/".join(segs[1:])
+    best_k = 0
+    for k in range(len(segs) - 1, 0, -1):
+        cand = "/".join(segs[:k])
+        if cand in known_refs:
+            best_k = k
+            break
+    if best_k > 0:
+        return "/".join(segs[:best_k]), "/".join(segs[best_k:])
+    return segs[0], "/".join(segs[1:])
+
+
+def _fetch_remote_blob_url(url):
+    """读取任意工作区同域仓库链接指向的文件内容（优先本地 clone git show，不命中再走临时裸缓存）。"""
+    parsed = _parse_remote_blob_url(url)
+    if not parsed:
+        return {"ok": False, "error": "无法识别的仓库链接"}
+    host, proj_path, project, tail, line = (
+        parsed["host"], parsed["project_path"], parsed["project"], parsed["tail"], parsed["line"]
+    )
+    local_repo = None
+    auth_origin = None
+    host_known = False
+    # 1) 优先直接按常规目录找该项目本地 clone（不触发全工作区慢扫描）
+    quick_cands = []
+    for root in ROOTS:
+        for sub in (os.path.join(root, "gits", project), os.path.join(root, project)):
+            if os.path.isdir(os.path.join(sub, ".git")):
+                quick_cands.append(sub)
+    scan_list = quick_cands + [r for r in _all_git_repos() if r not in quick_cands]
+    for r in scan_list:
+        ou = _git_origin_url(r)
+        parts = _parse_origin_parts(ou)
+        if not parts or parts["host"] != host:
+            continue
+        host_known = True
+        if not auth_origin:
+            if parts["scheme"] == "ssh":
+                auth_origin = "git@%s:%s.git" % (host, proj_path)
+            else:
+                auth_part = (parts["auth"] + "@") if parts["auth"] else ""
+                auth_origin = "%s://%s%s/%s.git" % (parts["scheme"], auth_part, host, proj_path)
+        if parts["project_path"].lower() == proj_path.lower() or os.path.basename(r).lower() == project.lower():
+            local_repo = r
+            auth_origin = ou
+            break
+    if not host_known:
+        return {"ok": False, "error": "工作区里没有 %s 的仓库，无法拉取线上文件" % host}
+
+    # 2) 拆分 ref 与文件路径
+    known_refs = set()
+    if local_repo:
+        known_refs.update(git_branches(local_repo))
+        rem_out = git_run(local_repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin")
+        for b in (rem_out or "").splitlines():
+            if b.startswith("origin/"):
+                known_refs.add(b[len("origin/"):])
+        tag_out = git_run(local_repo, "for-each-ref", "--format=%(refname:short)", "refs/tags")
+        known_refs.update(t for t in (tag_out or "").splitlines() if t)
+    ref, file_rel = _split_ref_and_file(tail, known_refs)
+    if not ref or not file_rel:
+        return {"ok": False, "error": "无法识别链接里的版本与文件路径"}
+
+    # 3) 优先从本地 clone 只读对象库取（零网络、绝不修改本地 clone）
+    if local_repo:
+        content = git_show_file(local_repo, ref, file_rel)
+        if content is not None:
+            return {"ok": True, "content": content, "path": file_rel, "ref": ref,
+                    "repo": proj_path, "line": line or 0, "source": "local",
+                    "lines": content.count("\n") + 1}
+
+    # 4) 本地没有该对象 → 用临时裸缓存拉取
+    bare_dir, sha = _ensure_remote_bare_fetch(auth_origin, ref)
+    if not bare_dir or not sha:
+        return {"ok": False, "error": "无法从远端仓库获取版本 %s" % ref}
+    content = git_show_file(bare_dir, sha, file_rel)
+    if content is None:
+        return {"ok": False, "error": "远端版本 %s 中不存在文件 %s" % (ref, file_rel)}
+    return {"ok": True, "content": content, "path": file_rel, "ref": ref,
+            "repo": proj_path, "line": line or 0, "source": "remote",
+            "lines": content.count("\n") + 1}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2258,15 +2471,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not a git repo"}, 400)
             return
         meta = git_commit_meta(repo, commit)
-        if not meta:
+        if meta:
+            hunks = git_file_diff(repo, commit, file_rel)
+            self._json({"meta": meta, "hunks": hunks or [], "file": file_rel, "source": "local"})
+            return
+        # 本地仓库没有该提交：走独立临时裸仓只读拉取（不修改用户本地 clone）
+        r_hunks, r_meta = _remote_read_diff(repo, commit, file_rel)
+        if not r_meta:
             self._json({"error": "commit not found"}, 404)
             return
-        hunks = git_file_diff(repo, commit, file_rel)
-        self._json({"meta": meta, "hunks": hunks or [], "file": file_rel})
+        self._json({"meta": r_meta, "hunks": r_hunks or [], "file": file_rel, "source": "remote"})
 
     def _api_git_file(self, qs):
         """某提交版本的完整文件内容（用于在提交 Diff 与完整文件间切换）。
-        分支/提交视图下目标文件可能只在 git 侧存在（工作区已删/改名）→ 存在性放宽为 git 侧。"""
+        分支/提交视图下目标文件可能只在 git 侧存在（工作区已删/改名）→ 存在性放宽为 git 侧；
+        本地对象库缺失时经临时裸仓只读回退到远端仓库（绝不修改用户本地 clone）。"""
         rel = (qs.get("path") or [""])[0]
         commit = (qs.get("commit") or [""])[0]
         abs_path = safe_path(rel)
@@ -2286,19 +2505,33 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not a git repo"}, 400)
             return
         meta = git_commit_meta(repo, commit)
-        if not meta:
-            self._json({"error": "commit not found"}, 404)
-            return
-        content = git_show_file(repo, commit, file_rel)
-        if content is None:
+        if meta:
+            content = git_show_file(repo, commit, file_rel)
+            if content is not None:
+                self._json({"meta": meta, "content": content, "file": file_rel,
+                            "lines": content.count("\n") + 1, "source": "local"})
+                return
             self._json({"error": "file not in this commit", "meta": meta}, 404)
             return
-        self._json({"meta": meta, "content": content, "file": file_rel,
-                    "lines": content.count("\n") + 1})
+        r_content, r_meta = _remote_read_file(repo, commit, file_rel)
+        if r_content is None:
+            self._json({"error": "commit or file not found"}, 404)
+            return
+        self._json({"meta": r_meta or {"hash": commit, "short": commit[:7], "author": "", "date": "", "subject": ""},
+                    "content": r_content, "file": file_rel,
+                    "lines": r_content.count("\n") + 1, "source": "remote"})
 
-    def _api_exists(self, qs):
-        """批量解析路径：先按相对根解析，不存在则按文件名在常见目录搜索。返回 {input: {abs, exists}}。"""
-        paths = qs.get("path") or []
+    def _api_git_remote_file(self, qs):
+        """GET /api/git/remote-file?url=... 读取工作区未检出/仅存在于远端分支或提交的仓库链接文件。"""
+        url = (qs.get("url") or [""])[0]
+        if not url:
+            self._json({"ok": False, "error": "url required"}, 400)
+            return
+        res = _fetch_remote_blob_url(url)
+        self._json(res, 200 if res.get("ok") else 404)
+
+    def _resolve_exists_paths(self, paths, from_path=""):
+        from_root = _root_for(from_path) if from_path else None
         result = {}
         for rel in paths:
             abs_path = safe_path(rel)
@@ -2306,15 +2539,50 @@ class Handler(BaseHTTPRequestHandler):
             if abs_path and os.path.exists(abs_path):
                 resolved = rel_of(abs_path)
             else:
-                # 兜底：按 basename 在候选目录搜索（覆盖未带 gits/ 前缀的仓库相对路径）
                 base = os.path.basename(rel.replace("\\", "/"))
                 if base:
-                    found = self._search_file(base, prefer_repo=self._repo_for_rel(rel)[0],
-                                              prefer_root=_root_for(rel))
-                    if found:
-                        resolved = found
+                    pref_root = from_root or _root_for(rel)
+                    # .java 裸文件名优先查类索引（O(1) 覆盖任意深度多模块，避免深层目录 BFS 漏检与卡顿）
+                    if base.endswith(".java") and pref_root:
+                        simple = base[:-5]
+                        suffix = "." + simple
+                        idx = _class_index(pref_root)
+                        hits = []
+                        for fqn, files in idx.items():
+                            if fqn == simple or fqn.endswith(suffix):
+                                hits.extend(files)
+                        if hits:
+                            hits.sort(key=lambda p: p.count("/"))
+                            resolved = hits[0]
+                    if not resolved:
+                        found = self._search_file(base, prefer_repo=self._repo_for_rel(rel)[0],
+                                                  prefer_root=pref_root)
+                        if found:
+                            resolved = found
             result[rel] = {"abs": resolved, "exists": bool(resolved)}
         self._json({"exists": result})
+
+    def _api_exists(self, qs):
+        """批量解析路径（GET 保留兼容）：支持可选 from=<当前文档路径> 锚定所属项目根。"""
+        paths = qs.get("path") or []
+        from_path = (qs.get("from") or [""])[0]
+        self._resolve_exists_paths(paths, from_path)
+
+    def _api_exists_post(self):
+        """POST /api/exists  body: {"paths": [...], "from": "..."} 避免大量裸路径触发 HTTP 431。"""
+        body = self._read_body()
+        if body is None:
+            return
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace") or "{}")
+        except Exception:
+            self._json({"error": "bad json"}, 400)
+            return
+        paths = data.get("paths") or data.get("path") or []
+        if isinstance(paths, str):
+            paths = [paths]
+        from_path = data.get("from") or ""
+        self._resolve_exists_paths(paths, from_path)
 
     def _api_git_resolve(self, qs):
         """批量把「仓库视角链接」解析成本地工作区文件（GET 保留兼容小批量查询）。
@@ -3534,6 +3802,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_git_diff(qs)
             elif path == "/api/git/file":
                 self._api_git_file(qs)
+            elif path == "/api/git/remote-file":
+                self._api_git_remote_file(qs)
             elif path == "/api/sync/status":
                 self._api_sync_status(qs)
             elif path == "/api/exists":
@@ -3564,6 +3834,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_web_def()
             elif path == "/api/projects":
                 self._api_projects_post(qs)
+            elif path == "/api/exists":
+                self._api_exists_post()
             elif path == "/api/git/resolve":
                 self._api_git_resolve_post()
             elif path == "/api/sync/pull":
