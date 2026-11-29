@@ -788,6 +788,44 @@ def git_branches(repo):
     return [b for b in out.splitlines() if b]
 
 
+def _git_resolve_rev(repo, rev):
+    """解析分支名/提交 hash：本地不存在但存在 origin/<rev>（远端跟踪分支）时返回 origin/<rev>。"""
+    if not rev:
+        return rev
+    if git_run(repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}") is not None:
+        return rev
+    if not rev.startswith("origin/"):
+        cand = "origin/" + rev
+        if git_run(repo, "rev-parse", "--verify", "--quiet", cand + "^{commit}") is not None:
+            return cand
+    return rev
+
+
+def git_branches_containing(repo, commit):
+    """返回包含指定提交的所有分支名（含 origin/* 远端跟踪分支，去掉 origin/ 前缀去重）。
+    用于提交锁定链接（/-/blob/<sha>/...）还原它真实所属的分支，而不是盲目显示本地检出分支。"""
+    if not repo or not commit:
+        return []
+    out = git_run(repo, "for-each-ref", "--contains", commit,
+                  "--format=%(refname:short)", "refs/heads/", "refs/remotes/")
+    if not out:
+        return []
+    names = []
+    seen = set()
+    for line in out.splitlines():
+        name = line.strip()
+        if not name:
+            continue
+        if name.startswith("origin/"):
+            name = name[len("origin/"):]
+        if not name or name == "HEAD" or name.endswith("/HEAD"):
+            continue
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
 def git_current_branch(repo):
     out = git_run(repo, "rev-parse", "--abbrev-ref", "HEAD")
     return out.strip() if out else ""
@@ -804,7 +842,8 @@ def _valid_rev(s):
 
 def git_log(repo, branch, limit=30):
     """最近提交列表：[{hash, short, author, date, subject}]"""
-    out = git_run(repo, "log", branch, "-n", str(limit),
+    rev = _git_resolve_rev(repo, branch)
+    out = git_run(repo, "log", rev, "-n", str(limit),
                   "--pretty=format:%H|%an|%ad|%s", "--date=format:%Y-%m-%d %H:%M")
     if not out:
         return []
@@ -820,23 +859,33 @@ def git_log(repo, branch, limit=30):
 
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DIFF_FILE_HDR_RE = re.compile(r"^(?:---|\+\+\+) (?:[ab]/|/dev/null)")
+
 
 def git_file_diff(repo, commit, rel_path):
-    """某次提交对单个文件的 diff：解析 hunks，返回 [{old_start, new_start, lines:[{type,text,old_no,new_no}]}]
-    type: ' ' 上下文 / '+' 新增 / '-' 删除；old_no/new_no 为该行在旧/新文件中的行号（删除行无 new_no，新增行无 old_no）。"""
-    out = git_run(repo, "show", commit, "--", rel_path)
+    """某次提交对单个文件的 diff：解析 hunks，返回 [{old_start, new_start, old_count, new_count, lines:[{type,text,old_no,new_no}]}]
+    type: ' ' 上下文 / '+' 新增 / '-' 删除；old_no/new_no 为该行在旧/新文件中的行号（删除行无 new_no，新增行无 old_no）。
+    用 --first-parent：merge 提交默认 git show 没有 patch，加 --first-parent 与 GitLab/GitHub「Changes」一致。"""
+    rev = _git_resolve_rev(repo, commit)
+    out = git_run(repo, "show", "--first-parent", rev, "--", rel_path)
     if out is None:
         return None
+    raw_lines = out.splitlines()
+    # 去掉 patch 尾部多余空行，避免在 hunk 末尾被当成幻影上下文行吃掉后续真实文件行
+    while raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
     hunks = []
     cur = None
     old_no = new_no = 0
     in_diff = False   # 已进入 "diff --git" 之后的正文区（提交信息在它之前）
-    for raw in out.splitlines():
+    for raw in raw_lines:
         if raw.startswith("diff "):
             in_diff = True
             cur = None
             continue
-        if raw.startswith("index ") or raw.startswith("\\ No newline"):
+        if raw.startswith("\\ No newline"):
+            continue
+        if cur is None and raw.startswith("index "):
             continue
         m = _HUNK_RE.match(raw)
         if m:
@@ -844,17 +893,26 @@ def git_file_diff(repo, commit, rel_path):
             if not in_diff:
                 continue
             old_no = int(m.group(1))
+            old_cnt = int(m.group(2)) if m.group(2) is not None else 1
             new_no = int(m.group(3))
-            cur = {"old_start": old_no, "new_start": new_no, "lines": []}
+            new_cnt = int(m.group(4)) if m.group(4) is not None else 1
+            cur = {"old_start": old_no, "new_start": new_no,
+                   "old_count": old_cnt, "new_count": new_cnt, "lines": []}
             hunks.append(cur)
             continue
         if cur is None:
             # hunk 之前的文件头（--- a/xxx / +++ b/xxx）在这里被跳过。
-            # 注意：hunk 内部同样可能以 --- / +++ 开头的行，那是**真实正文**
-            # （SQL 注释 "-- xxx"、Markdown 分隔线 "--- xxx"），不能当文件头丢掉，
-            # 丢了会导致该行从 diff 里消失、后续行号错位、diff 视图整体串行。
             continue
-        if raw[:1] == " ":
+        # 按形状识别新文件头（--- a/x、+++ b/x、--- /dev/null），不误伤 hunk 内的 SQL 注释 "-- xxx" 或 Markdown "---"
+        if _DIFF_FILE_HDR_RE.match(raw):
+            cur = None
+            continue
+        if raw == "":
+            # 部分工具会裁掉空上下文行的前导空格：hunk 内部的空行仍是真实上下文行
+            cur["lines"].append({"type": " ", "text": "", "old_no": old_no, "new_no": new_no})
+            old_no += 1
+            new_no += 1
+        elif raw[:1] == " ":
             cur["lines"].append({"type": " ", "text": raw[1:], "old_no": old_no, "new_no": new_no})
             old_no += 1
             new_no += 1
@@ -868,7 +926,8 @@ def git_file_diff(repo, commit, rel_path):
 
 
 def git_commit_meta(repo, commit):
-    out = git_run(repo, "show", "-s", "--pretty=format:%H|%an|%ad|%s", "--date=format:%Y-%m-%d %H:%M", commit)
+    rev = _git_resolve_rev(repo, commit)
+    out = git_run(repo, "show", "-s", "--pretty=format:%H|%an|%ad|%s", "--date=format:%Y-%m-%d %H:%M", rev)
     if not out:
         return None
     parts = out.split("|", 3)
@@ -895,7 +954,8 @@ def _git_show_cached(repo, commit, rel_path):
 
     失败时抛异常而不是返回 None：lru_cache 只缓存成功返回值，异常不缓存 ——
     仓库同步/拉取完成后重试就能拿到内容，不会把一次偶发失败永久钉住。"""
-    out = git_run(repo, "cat-file", "blob", "%s:%s" % (commit, rel_path))
+    rev = _git_resolve_rev(repo, commit)
+    out = git_run(repo, "cat-file", "blob", "%s:%s" % (rev, rel_path))
     if out is None:
         raise _GitBlobMissing()
     # 只去掉结尾**一个**换行：文件末尾的空行是真实内容，rstrip("\n") 会把它连同换行
@@ -1276,15 +1336,18 @@ def _type_fqn_in_tree(tree, type_name, pkg, prefer_root=None):
         if not base:
             continue
         fqn = base + "." + type_name
-        if _type_src_exists(fqn, prefer_root):
-            return fqn  # 仓库内确有该类型 → 项目内，权威
+        # JDK / 外部框架通配符导入不可能有本地源码，跳过类索引查询（避免无谓触发全库索引）
         if base.startswith(("java.", "javax.")):
             if jdk_hit is None:
                 jdk_hit = fqn
-        elif _is_external_fqn(base + "."):
+            continue
+        if _is_external_fqn(base + "."):
             if ext_hit is None:
                 ext_hit = fqn
-        elif proj_hit is None:
+            continue
+        if _type_src_exists(fqn, prefer_root):
+            return fqn  # 仓库内确有该类型 → 项目内，权威
+        if proj_hit is None:
             proj_hit = fqn
     # 3. java.lang 隐式导入白名单（优先于通配符兜底：String 是 java.lang.String 而非 java.util.String）
     if type_name in _JAVA_LANG_TYPES:
@@ -1449,72 +1512,88 @@ _REPO_SCAN_MAX_DEPTH = 6
 
 
 def _discover_git_repos(root):
-    """扫描 <root>/gits 下的 git 仓库目录（含多层嵌套）。
+    """扫描 <root>（含 <root>/gits 及任意子目录）下的 git 仓库目录（含多层嵌套）。
     只按目录名找 .git（含 .git 是文件的情况：submodule/worktree），
     跳过 src/target 等大目录 —— 仓库不会挂在源码树里。"""
-    gits_dir = os.path.join(root, "gits")
-    if not os.path.isdir(gits_dir):
+    if not root or not os.path.isdir(root):
         return []
     repos = []
-    stack = [(gits_dir, 0)]
-    while stack:
-        d, depth = stack.pop()
-        try:
-            entries = list(os.scandir(d))
-        except OSError:
-            continue
-        for e in entries:
+    seen = set()
+
+    def _scan(start_dir):
+        if not os.path.isdir(start_dir):
+            return
+        stack = [(start_dir, 0)]
+        while stack:
+            d, depth = stack.pop()
             try:
-                if e.name == ".git":
-                    repos.append(os.path.dirname(e.path))
-                    continue
-                if not e.is_dir(follow_symlinks=False):
-                    continue
+                entries = list(os.scandir(d))
             except OSError:
                 continue
-            if e.name in _REPO_SCAN_SKIP:
-                continue
+            has_git = False
+            sub_dirs = []
+            for e in entries:
+                try:
+                    if e.name == ".git":
+                        has_git = True
+                        continue
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                if e.name in _REPO_SCAN_SKIP:
+                    continue
+                sub_dirs.append(e.path)
+            if has_git:
+                rp = _root_real(d)
+                if rp not in seen:
+                    seen.add(rp)
+                    repos.append(d)
             if depth < _REPO_SCAN_MAX_DEPTH:
-                stack.append((e.path, depth + 1))
+                for sd in sub_dirs:
+                    stack.append((sd, depth + 1))
+
+    gits_dir = os.path.join(root, "gits")
+    if os.path.isdir(gits_dir):
+        _scan(gits_dir)
+    _scan(root)
     repos.sort()
     return repos
 
 
+_JAVA_ROOT_SKIP = frozenset({
+    ".git", "target", "build", "dist", "node_modules", ".idea", ".mvn", "out", "docs", "doc"
+})
+
+
 @functools.lru_cache(maxsize=512)
 def _repo_java_roots(repo_dir):
-    """仓库内的 java 源码根目录：
-      <repo>/src/{main,test}/java          —— 仓库本身就是一个模块
-      <repo>/*/src/{main,test}/java       —— 仓库里再分模块（product-api / product-business …）
-      <repo>/*/*/src/{main,test}/java    —— 再嵌一层（group/module 布局）
-    多模块布局下同名类很常见，按「模块 src 根 + 包路径」定位才不会跳错。
-    只收「真的有 src 目录」的模块 —— 收太多会让每次类型查找多几百次 stat。"""
+    """仓库内的 java 源码根目录（任意嵌套深度，覆盖 gits/<proj>/xls-platform/jar/<mod>/src/main/java）：
+    遇到含 src/{main,test}/java 的模块即收录且不再深入 src 内部，避免无谓遍历源码树。"""
     roots = []
-    for sub in ("main", "test"):
-        roots.append(os.path.join(repo_dir, "src", sub, "java"))
-    try:
-        names = sorted(os.listdir(repo_dir))
-    except OSError:
-        names = []
-    for name in names:
-        if name in (".git", "target", "node_modules", "docs", "doc"):
+    stack = [(repo_dir, 0)]
+    while stack:
+        d, depth = stack.pop()
+        src_dir = os.path.join(d, "src")
+        if os.path.isdir(src_dir):
+            for sub in ("main", "test"):
+                jdir = os.path.join(src_dir, sub, "java")
+                if os.path.isdir(jdir):
+                    roots.append(jdir)
+        if depth >= 6:
             continue
-        p = os.path.join(repo_dir, name)
-        if not os.path.isdir(p) or not os.path.isdir(os.path.join(p, "src")):
-            continue
-        for sub in ("main", "test"):
-            roots.append(os.path.join(p, "src", sub, "java"))
         try:
-            sub_names = sorted(os.listdir(p))
+            entries = sorted(os.scandir(d), key=lambda e: e.name)
         except OSError:
             continue
-        for name2 in sub_names:
-            if name2 in (".git", "target", "node_modules", "docs", "doc"):
+        for e in entries:
+            if e.name == "src" or e.name in _JAVA_ROOT_SKIP:
                 continue
-            p2 = os.path.join(p, name2)
-            if not os.path.isdir(p2) or not os.path.isdir(os.path.join(p2, "src")):
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append((e.path, depth + 1))
+            except OSError:
                 continue
-            for sub in ("main", "test"):
-                roots.append(os.path.join(p2, "src", sub, "java"))
     return tuple(roots)
 
 
@@ -1668,14 +1747,27 @@ def _resolve_git_repo_url(url, prefer_root=None):
         return None
     project, tail = info["project"], info["tail"]
     cands = []
+    seen_cands = set()
+
+    def _add_cand(p):
+        if p and os.path.isdir(p):
+            rp = _root_real(p)
+            if rp not in seen_cands:
+                seen_cands.add(rp)
+                cands.append(p)
+
     for root in ([prefer_root] if prefer_root else []) + list(ROOTS):
         if not root:
             continue
-        cand = os.path.join(root, "gits", project)
-        if os.path.isdir(cand) and cand not in cands:
-            cands.append(cand)
-    if not cands:
-        cands = [r for r in _all_git_repos() if os.path.basename(r) == project]
+        _add_cand(os.path.join(root, "gits", project))
+        _add_cand(os.path.join(root, project))
+    if prefer_root:
+        for r in _all_git_repos(prefer_root):
+            if os.path.basename(r) == project:
+                _add_cand(r)
+    for r in _all_git_repos():
+        if os.path.basename(r) == project:
+            _add_cand(r)
     if not cands:
         return None
     segs = [s for s in tail.split("/") if s]
@@ -1692,29 +1784,49 @@ def _resolve_git_repo_url(url, prefer_root=None):
                 rel_n = rel.replace("\\", "/")
                 if rel_n == suffix or rel_n.endswith("/" + suffix):
                     ref = "/".join(segs[:k])
+                    kind = _git_ref_kind(repo, ref) if ref else ""
                     return {
                         "path": rel_of(os.path.join(repo, rel.replace("/", os.sep))),
                         "line": info["line"],
                         "repo": project,
                         "ref": ref,
-                        # 该 ref（分支/标签）本地是否存在：存在则前端可按这个 git 版本打开
-                        "refExists": bool(ref) and _git_ref_exists(repo, ref),
+                        # refKind 区分 branch / tag / commit：前端绝不把 commit hash 当分支名传给后端
+                        "refExists": bool(kind),
+                        "refKind": kind,
                     }
     return None
 
 
 @functools.lru_cache(maxsize=256)
-def _git_ref_exists(repo, ref):
-    """本地是否有这个 ref（分支/标签/提交）。只认本地分支与 origin/* 远端分支。
-
-    加缓存：一篇文档里上百个链接往往只对应少数几个分支，逐个 URL 起一次
-    git rev-parse 子进程会把解析拖到好几秒（链接要等这么久才能变成可点的）。"""
+def _git_ref_kind(repo, ref):
+    """判定 ref 的类型：'branch' | 'tag' | 'commit' | ''（本地不存在）。
+    检查本地分支、origin/* 远端跟踪分支、标签及具体提交 hash。"""
     if not ref:
-        return False
+        return ""
+    resolved = ""
     for name in (ref, "origin/" + ref):
         if git_run(repo, "rev-parse", "--verify", "--quiet", name + "^{commit}") is not None:
-            return True
-    return False
+            resolved = name
+            break
+    if not resolved:
+        return ""
+    local_branches = set(git_branches(repo))
+    if ref in local_branches:
+        return "branch"
+    rem_out = git_run(repo, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin")
+    rem_branches = {b[len("origin/"):] for b in (rem_out or "").splitlines() if b.startswith("origin/")}
+    if ref in rem_branches:
+        return "branch"
+    tag_out = git_run(repo, "for-each-ref", "--format=%(refname:short)", "refs/tags")
+    tags = set((tag_out or "").splitlines())
+    if ref in tags:
+        return "tag"
+    return "commit"
+
+
+def _git_ref_exists(repo, ref):
+    """兼容旧调用：返回 ref 在本地是否存在。"""
+    return bool(_git_ref_kind(repo, ref))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1782,6 +1894,13 @@ class Handler(BaseHTTPRequestHandler):
             abs_path = _VTOP[_CURRENT]
         else:
             abs_path = safe_path(rel) if rel else ROOTS[0]
+            # 容错：旧持久化展开状态可能带重复的项目前缀（X/X/...），若该目录不存在则剥去一层前缀重试
+            if rel and (not abs_path or not os.path.isdir(abs_path)):
+                segs = rel.split("/")
+                if len(segs) >= 2 and segs[0] == segs[1] and segs[0] in _VTOP:
+                    alt = safe_path("/".join(segs[1:]))
+                    if alt and os.path.isdir(alt):
+                        abs_path = alt
         if not abs_path or not os.path.isdir(abs_path):
             self._json({"error": "dir not found", "path": rel}, 404)
             return
@@ -2069,7 +2188,8 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _api_git_meta(self, qs):
-        """返回文件所属仓库：当前分支、分支列表、最近提交。path 可为文件或目录。"""
+        """返回文件所属仓库：当前分支、分支列表、最近提交。path 可为文件或目录。
+        支持可选 commit 参数：返回包含该提交的分支列表 commit_branches（含远端跟踪分支）。"""
         rel = (qs.get("path") or [""])[0]
         abs_path = safe_path(rel)
         if not abs_path or not os.path.exists(abs_path):
@@ -2080,11 +2200,26 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"repo": None, "branches": [], "commits": [], "current": "",
                         "rel_to_repo": None})
             return
-        branch = (qs.get("branch") or [""])[0] or git_current_branch(repo)
-        if (qs.get("branch") or [""])[0] and not _valid_rev(branch):
+        branch_param = (qs.get("branch") or [""])[0]
+        commit_param = (qs.get("commit") or [""])[0]
+        if branch_param and not _valid_rev(branch_param):
             self._json({"error": "invalid branch"}, 400)
             return
+        if commit_param and not _valid_rev(commit_param):
+            self._json({"error": "invalid commit"}, 400)
+            return
         branches = git_branches(repo)
+        commit_branches = git_branches_containing(repo, commit_param) if commit_param else []
+        current_head = git_current_branch(repo)
+        branch = branch_param or current_head
+        # 如果请求的分支仅存在于 origin/<branch>（远端跟踪分支），也补进下拉列表
+        if branch_param and branch_param not in branches:
+            if _git_ref_kind(repo, branch_param) == "branch":
+                branches.append(branch_param)
+        # 如果查询了锁定提交，把包含它的首个分支（即使仅在远端）也补进下拉列表
+        for cb in commit_branches:
+            if cb not in branches:
+                branches.append(cb)
         commits = git_log(repo, branch, 30)
         rel_to_repo = rel_of(abs_path)
         repo_rel = rel_of(repo)
@@ -2092,28 +2227,36 @@ class Handler(BaseHTTPRequestHandler):
             rel_to_repo = rel_to_repo[len(repo_rel) + 1:]
         elif rel_to_repo == repo_rel:
             rel_to_repo = "."
+        repo_group = os.path.dirname(os.path.normpath(repo)).replace("\\", "/")
         self._json({"repo": os.path.basename(repo), "repo_root": repo,
+                    "repo_group": repo_group,
                     "branches": branches, "current": branch, "commits": commits,
+                    "commit_branches": commit_branches,
                     "rel_to_repo": rel_to_repo, "branch": branch})
 
     def _api_git_diff(self, qs):
-        """某提交对某文件的改动：作者 + hunks。commit 需是 hash 或 ref。"""
+        """某提交对某文件的改动：作者 + hunks。commit 需是 hash 或 ref。
+        与 /api/git/file 保持一致：文件在工作区已删除/改名时仍可按仓库内路径取提交 diff。"""
         rel = (qs.get("path") or [""])[0]
         commit = (qs.get("commit") or [""])[0]
         abs_path = safe_path(rel)
-        if not abs_path or not os.path.isfile(abs_path) or not _valid_rev(commit):
+        if not abs_path or not _valid_rev(commit):
             self._json({"error": "invalid params"}, 400)
             return
-        repo = find_git_root(abs_path)
+        if os.path.isfile(abs_path):
+            repo = find_git_root(abs_path)
+            file_rel = rel_of(abs_path)
+            if repo:
+                repo_rel = rel_of(repo)
+                if file_rel.startswith(repo_rel + "/"):
+                    file_rel = file_rel[len(repo_rel) + 1:]
+                else:
+                    file_rel = os.path.basename(file_rel)
+        else:
+            repo, file_rel = self._repo_for_rel(rel)
         if not repo:
             self._json({"error": "not a git repo"}, 400)
             return
-        repo_rel = rel_of(repo)
-        file_rel = rel_of(abs_path)
-        if file_rel.startswith(repo_rel + "/"):
-            file_rel = file_rel[len(repo_rel) + 1:]
-        else:
-            file_rel = os.path.basename(file_rel)
         meta = git_commit_meta(repo, commit)
         if not meta:
             self._json({"error": "commit not found"}, 404)
@@ -2174,13 +2317,34 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"exists": result})
 
     def _api_git_resolve(self, qs):
-        """批量把「仓库视角链接」解析成本地工作区文件。
+        """批量把「仓库视角链接」解析成本地工作区文件（GET 保留兼容小批量查询）。
 
         url=https://git.tommy.com.cn/<group>/<sub>/<project>/-/blob/<ref>/<path>#L12
-        → {path: "<vtop>/gits/<project>/<...>", line: 12}（解析不到则不出现在结果里）。
-        前端拿它把远端链接变成「点开本地代码弹窗」的链接。"""
+        → {path: "<vtop>/gits/<project>/<...>", line: 12, ref, refExists, refKind}。"""
         urls = qs.get("url") or []
         prefer_root = _root_for((qs.get("path") or [""])[0]) if (qs.get("path") or [""]) else None
+        self._resolve_git_urls(urls, prefer_root)
+
+    def _api_git_resolve_post(self):
+        """POST /api/git/resolve  body: {"urls": [...], "path": "..."}
+        链接密集文档（上百条 GitLab 链接）塞进 GET query 会超请求头上限返回 431，
+        改走 POST body 彻底避免 431 导致整篇文档所有链接全部解析失败。"""
+        body = self._read_body()
+        if body is None:
+            return
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace") or "{}")
+        except Exception:
+            self._json({"error": "bad json"}, 400)
+            return
+        urls = data.get("urls") or data.get("url") or []
+        if isinstance(urls, str):
+            urls = [urls]
+        path_arg = data.get("path") or ""
+        prefer_root = _root_for(path_arg) if path_arg else None
+        self._resolve_git_urls(urls, prefer_root)
+
+    def _resolve_git_urls(self, urls, prefer_root):
         resolved = {}
         for u in urls:
             if not u or u in resolved:
@@ -2564,6 +2728,26 @@ class Handler(BaseHTTPRequestHandler):
             return alt
         if fqn and _is_external_fqn(fqn):
             return None
+        # 先在类索引里按简单类名 O(N_index) 内存查找，避免未解析类型每次走磁盘全树 BFS 拖慢点击
+        simple_name = type_name.rsplit(".", 1)[-1]
+        if proj_root and simple_name:
+            idx = _class_index(proj_root)
+            if idx:
+                suffix = "." + simple_name
+                cands_by_name = []
+                for k_fqn, files in idx.items():
+                    if k_fqn == simple_name or k_fqn.endswith(suffix):
+                        cands_by_name.extend(files)
+                if cands_by_name:
+                    cands_by_name.sort(key=lambda p: p.count("/"))
+                    pref_repo = self._repo_for_rel(src_path)[0]
+                    if pref_repo:
+                        pref_real = _root_real(pref_repo)
+                        for c in cands_by_name:
+                            crepo = self._repo_for_rel(c)[0]
+                            if crepo and _root_real(crepo) == pref_real:
+                                return c
+                    return cands_by_name[0]
         return self._search_file(type_name + ".java", view_commit,
                                  prefer_repo=self._repo_for_rel(src_path)[0],
                                  prefer_root=proj_root)
@@ -3380,6 +3564,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_web_def()
             elif path == "/api/projects":
                 self._api_projects_post(qs)
+            elif path == "/api/git/resolve":
+                self._api_git_resolve_post()
             elif path == "/api/sync/pull":
                 self._api_sync_pull()
             else:

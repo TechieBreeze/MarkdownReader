@@ -3408,7 +3408,9 @@ function renderCodeTabContent(tab) {
   const ct = $("#ct-scroll");
   ct.classList.toggle("jump-hover", isJavaPath(tab.path));   // 仅 Java 视图：可跳转 token 显示 hover
   if (diffView) {
-    renderFileWithDiff(tab.diffData.fileLines, tab.diffData.hunks, tab.diffData.meta, ct, tab.path);
+    renderFileWithDiff(tab.diffData.fileLines, tab.diffData.hunks, tab.diffData.meta, ct, tab.path, tab.jumpLine || null);
+    if (tab.jumpLine) requestAnimationFrame(() => scrollCodeToLine(tab.jumpLine, ct));
+    if (tab.jumpLine) flashRowOnce(ct, tab.jumpLine);
   } else {
     if (fileView) {
       if (Array.isArray(tab.diffData.fileLines)) {
@@ -3463,37 +3465,53 @@ function renderCodeTabContent(tab) {
 async function applyTabGitView(tab, branch, commit) {
   if (!tab || tab.kind !== "code" || (!branch && !commit)) return;
   try {
-    if (commit) {
-      // 提交视图优先于分支视图：跳转带入的是某个提交时，必须按提交显示
-      // （否则会被「记忆分支」覆盖 → 跳过去只剩分支版本，diff 没了）。
-      // 提交视图：diff 与该提交版本的文件一起拉 —— 少了 hunks 就只剩纯文本，
-      // 「原本显示 diff，跳到别的文件后 diff 没了」。
-      const [fj, dj] = await Promise.all([
-        api("/api/git/file?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(commit)).catch(() => null),
-        api("/api/git/diff?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(commit)).catch(() => null),
+    // 若调用方把 commit hash 传进 branch 且不在分支列表里，按 commit 视图处理（绝不回退成本地分支）
+    const looksLikeCommit = !!branch && !(tab.git && tab.git.branches && tab.git.branches.includes(branch))
+      && /^[0-9a-f]{7,40}$/i.test(branch);
+    const effBranch = branch && !looksLikeCommit ? branch : null;
+    const effCommit = commit || (looksLikeCommit ? branch : null);
+    if (effCommit) {
+      // 提交视图优先于分支视图：跳转带入的是某个提交时，必须按提交显示该提交版本的文件内容、行号与所属分支
+      const [fj, dj, mj] = await Promise.all([
+        api("/api/git/file?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(effCommit)).catch(() => null),
+        api("/api/git/diff?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(effCommit)).catch(() => null),
+        api("/api/git/meta?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(effCommit)).catch(() => null),
       ]);
-      if (fj) {
+      if (mj && tab.git) {
+        if (Array.isArray(mj.branches)) tab.git.branches = mj.branches;
+        const cbs = Array.isArray(mj.commit_branches) ? mj.commit_branches : [];
+        if (cbs.length) {
+          const picked = cbs[0];
+          if (!tab.git.branches.includes(picked)) tab.git.branches.push(picked);
+          tab.git.current = picked;
+        }
+      }
+      if (fj || dj) {
         tab._viewBranch = null;
         tab.branchContent = null;
-        tab.commit = commit;
+        tab.commit = effCommit;
         const hunks = dj && dj.hunks && dj.hunks.length ? dj.hunks : [];
-        tab.diffData = { fileLines: fj.content.split("\n"), hunks, meta: (dj && dj.meta) || fj.meta || null };
+        const fileLines = fj && fj.content != null ? fj.content.split("\n") : null;
+        tab.diffData = { fileLines, hunks, meta: (dj && dj.meta) || (fj && fj.meta) || null };
         if (hunks.length) {
           let added = 0, removed = 0;
           hunks.forEach(h => h.lines.forEach(l => { if (l.type === "+") added++; else if (l.type === "-") removed++; }));
-          tab.gitinfoHtml = gitInfoHtml((dj && dj.meta) || fj.meta, added, removed);
+          tab.gitinfoHtml = gitInfoHtml((dj && dj.meta) || (fj && fj.meta), added, removed);
           tab.diffOn = true;    // 默认 diff 视图
         } else {
-          tab.gitinfoHtml = gitInfoHtml((dj && dj.meta) || fj.meta, 0, 0, "⚠ 此提交未修改该文件");
-          tab.diffOn = false;   // 该提交没改这个文件 → 只有文件视图
+          tab.gitinfoHtml = gitInfoHtml((dj && dj.meta) || (fj && fj.meta), 0, 0, "⚠ 此提交未修改该文件");
+          tab.diffOn = false;   // 该提交没改这个文件 → 仍展示该提交版本的文件内容（绝不回退工作区副本）
         }
       }
-    } else if (branch) {
-      const fj = await api("/api/git/file?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(branch)).catch(() => null);
+    } else if (effBranch) {
+      const fj = await api("/api/git/file?path=" + encodeURIComponent(tab.path) + "&commit=" + encodeURIComponent(effBranch)).catch(() => null);
       if (fj) {
-        tab._viewBranch = branch;
+        tab._viewBranch = effBranch;
         tab.branchContent = fj.content;
-        if (tab.git) tab.git.current = branch;
+        if (tab.git) {
+          if (!tab.git.branches.includes(effBranch)) tab.git.branches.push(effBranch);
+          tab.git.current = effBranch;
+        }
         tab.commit = null; tab.diffData = null; tab.gitinfoHtml = null; tab.diffOn = true;
       }
     }
@@ -3504,21 +3522,24 @@ async function applyTabGitView(tab, branch, commit) {
 /* 代码标签页 git 元数据：分支 + 最近提交。非 git 仓库（repo=null）→ tab.git=null，工具条隐藏 */
 async function loadCodeTabGit(tab, { branch = null, commit = null } = {}) {
   try {
-    const j = await api("/api/git/meta?path=" + encodeURIComponent(tab.path));
+    let url = "/api/git/meta?path=" + encodeURIComponent(tab.path);
+    if (branch) url += "&branch=" + encodeURIComponent(branch);
+    if (commit) url += "&commit=" + encodeURIComponent(commit);
+    const j = await api(url);
     if (j.repo === null || !j.branches.length) {
       tab.git = null;
       return;
     }
-    tab.git = { branches: j.branches, current: j.current, commits: j.commits || [], repo: j.repo };
+    tab.git = { branches: j.branches, current: j.current, commits: j.commits || [], repo: j.repo, repoGroup: j.repo_group || "" };
     tab.branchContent = null;
     tab.commit = null;
     tab.diffData = null;
     tab.gitinfoHtml = null;
     tab.diffOn = true;
     tab._branchSeq = 0;
-    // 默认打开分支：跳转带入的分支优先；否则记忆分支（存在时）；否则本地分支（effBranch=null 保持现状）
-    const mem = getDefaultBranch(j.repo);
-    const effBranch = branch || (mem && j.branches.includes(mem) ? mem : null);
+    // 默认打开分支：锁定提交 / 跳转带入的分支优先；否则记忆分支（同仓库或同模块组，存在时）；否则本地分支
+    const mem = getDefaultBranch(j.repo, j.repo_group);
+    const effBranch = commit ? null : (branch || (mem && j.branches.includes(mem) ? mem : null));
     await applyTabGitView(tab, effBranch, commit);   // 跳转带入的分支/提交，或记忆分支
     if (curActiveId() === tab.id) renderCodeTabContent(tab);
   } catch (e) {
@@ -3552,10 +3573,10 @@ function initCodeTabGitbar(tab) {
     info.innerHTML = tab.gitinfoHtml || "";
     info.style.display = tab.gitinfoHtml ? "flex" : "none";
   }
-  // diff/文件视图开关：仅当选了具体 commit 且 diff 数据就绪时显示
+  // diff/文件视图开关：仅当选了具体 commit 且有 diff hunks 时显示
   const toggle = $("#ct-diff-toggle");
   if (toggle) {
-    const show = !!(tab.commit && tab.diffData);
+    const show = !!(tab.commit && tab.diffData && tab.diffData.hunks && tab.diffData.hunks.length);
     toggle.style.display = show ? "" : "none";
     toggle.textContent = tab.diffOn === false ? "文件视图" : "diff 视图";
     toggle.classList.toggle("on", tab.diffOn !== false);
@@ -3576,8 +3597,17 @@ function fillCodeTabCommitSelect(tab, branch) {
   });
   sel.innerHTML = opts.join("");
   if (tab.commit) {
-    const idx = Array.prototype.findIndex.call(sel.options, o => o.value === tab.commit);
-    sel.selectedIndex = idx >= 0 ? idx : 0;
+    let idx = Array.prototype.findIndex.call(sel.options, o => o.value === tab.commit || o.value.startsWith(tab.commit));
+    if (idx < 0) {
+      const m = tab.diffData && tab.diffData.meta;
+      const label = m ? `${m.short} ${m.author} ${m.date} ${(m.subject || "").slice(0, 30)}` : String(tab.commit).slice(0, 7);
+      const opt = document.createElement("option");
+      opt.value = tab.commit;
+      opt.textContent = label;
+      sel.appendChild(opt);
+      idx = sel.options.length - 1;
+    }
+    sel.selectedIndex = idx;
   } else {
     sel.selectedIndex = 0;
   }
@@ -3586,7 +3616,7 @@ function fillCodeTabCommitSelect(tab, branch) {
 /* 代码标签页：分支切换 → 重拉该分支的提交 + 该分支 HEAD 下当前文件的真实内容（缓存 branchContent，_branchSeq 竞态守卫） */
 async function onCodeTabBranchChange(tab) {
   const branch = $("#ct-branch").value;
-  if (tab.git && tab.git.repo) setDefaultBranch(tab.git.repo, branch);   // 手动切换 → 记住该分支
+  if (tab.git && tab.git.repo) setDefaultBranch(tab.git.repo, branch, tab.git.repoGroup);   // 手动切换 → 记住该分支（同步到同模块组）
   const seq = (tab._branchSeq || 0) + 1;
   tab._branchSeq = seq;
   tab._viewBranch = branch;
@@ -3643,8 +3673,9 @@ async function onCodeTabCommitChange(tab) {
     const m = j.meta;
     tab.commit = val;
     if (!j.hunks || !j.hunks.length) {
-      // 该提交未改此文件：保持当前视图，只提示
-      tab.diffData = null;
+      // 该提交未改此文件：仍必须展示该提交版本的文件内容（而非退回工作区/分支副本）
+      tab.diffData = fj && fj.content != null ? { fileLines: fj.content.split("\n"), hunks: [], meta: m } : null;
+      tab.diffOn = false;
       tab.gitinfoHtml =
         `<span class="gi-hash">${m.short}</span><span class="gi-author">${escapeHtml(m.author)}</span>` +
         `<span class="gi-date">${m.date}</span><span class="gi-subject">${escapeHtml(m.subject)}</span>` +
@@ -3813,22 +3844,28 @@ function applyRepoLinkHit(a, r) {
   a.dataset.repoApplied = "1";
   const abs = r.path;
   const line = r.line || null;
-  // URL 里的 ref（分支/标签）：本地有就按那个 git 版本打开，没有就退回工作区版本
-  const ref = r.refExists ? (r.ref || null) : null;
+  // 区分 branch vs commit/tag：GitLab 永久链接 /-/blob/<sha>/... 锁定的是提交，绝不当成分支名传给后端
+  const rawRef = r.refExists ? (r.ref || null) : null;
+  const refKind = r.refKind || (/^[0-9a-f]{7,40}$/i.test(rawRef || "") ? "commit" : "branch");
+  const branchRef = rawRef && refKind === "branch" ? rawRef : null;
+  const commitRef = rawRef && refKind !== "branch" ? rawRef : null;
+  const viewOpt = commitRef ? { commit: commitRef } : (branchRef ? { branch: branchRef } : {});
   a.removeAttribute("target");
   a.classList.add("repo-local");
-  a.dataset.repoRef = ref || "";
-  a.title = "打开本地代码: " + abs + (line ? " :" + line : "") +
-    (ref ? "（" + ref + " 版本）" : "") +
+  a.dataset.repoRef = rawRef || "";
+  a.dataset.repoRefKind = rawRef ? refKind : "";
+  const refNote = branchRef ? `（${branchRef} 版本）`
+    : (commitRef ? `（链接锁定提交 ${commitRef.slice(0, 7)}）` : "");
+  a.title = "打开本地代码: " + abs + (line ? " :" + line : "") + refNote +
     "（Ctrl+点击开为标签页；Shift+点击/右键按常规方式打开仓库链接）";
   a.addEventListener("click", (e) => {
     if (e.shiftKey) return;    // Shift+点击 → 浏览器原生（新窗口打开远端）
     e.preventDefault();
     const kind = tabKindForPath(abs);
-    if (kind === "md") { pushNav(abs, line); openTab(abs, { line, branch: ref }); return; }
+    if (kind === "md") { pushNav(abs, line); openTab(abs, { line, ...viewOpt }); return; }
     pushNav(abs, line);
-    if (e.ctrlKey || e.metaKey) openTab(abs, { line, branch: ref });
-    else openCodeModal(abs, line, { branch: ref });
+    if (e.ctrlKey || e.metaKey) openTab(abs, { line, ...viewOpt });
+    else openCodeModal(abs, line, viewOpt);
   });
 }
 
@@ -3842,20 +3879,25 @@ function applyRepoLinkHitsToDom() {
   });
 }
 
-async function resolveRepoLinks(links) {
+async function resolveRepoLinks(links, mdPath) {
   if (!links || !links.length) return;
   const urls = links.map(a => a.getAttribute("href") || "");
   // 已解析过的同步套用（不必等请求）
   urls.forEach((u, i) => { const hit = _repoLinkHits.get(u); if (hit) applyRepoLinkHit(links[i], hit); });
-  const todo = urls.filter(u => u && !_repoLinkHits.has(u));
+  const todo = [...new Set(urls.filter(u => u && !_repoLinkHits.has(u)))];
   if (!todo.length) { applyRepoLinkHitsToDom(); return; }
   try {
-    // 分批请求：一篇文档可能有上百个仓库链接，一次塞进 query 会让 URL 过长
-    const CHUNK = 60;
+    // URL 列表放 POST body：链接密集文档可能有上百个仓库链接，走 GET query 会超请求头上限（431）导致整批失败
+    const CHUNK = 100;
     for (let i = 0; i < todo.length; i += CHUNK) {
       const part = todo.slice(i, i + CHUNK);
-      const q = part.map(u => "url=" + encodeURIComponent(u)).join("&");
-      const j = await api("/api/git/resolve?" + q);
+      const r = await fetch("/api/git/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ urls: part, path: mdPath || "" }),
+      });
+      if (!r.ok) continue;
+      const j = await r.json();
       const map = j.resolved || {};
       part.forEach(u => { const hit = map[u]; if (hit) _repoLinkHits.set(u, hit); });
       // 每批解析完就套用到当前 DOM（文档可能已重渲染）
@@ -3967,7 +4009,7 @@ function renderContent(mdText, mdPath) {
   // 仓库视角链接 → 本地文件（点开弹窗）；解析失败保持「新标签页打开远端」
   // 先套用已解析过的（重渲染后不必等请求），再解析没解析过的
   applyRepoLinkHitsToDom();
-  if (repoLinks.length) resolveRepoLinks(repoLinks);
+  if (repoLinks.length) resolveRepoLinks(repoLinks, mdPath);
   // mermaid 渲染
   renderMermaid();
   // 标注语言的代码块做语法高亮（mermaid 已单独处理）
@@ -4402,6 +4444,20 @@ function mermaidDarkenSvg(svg) {
   });
 }
 
+/* 确保 SVG 是良构 XML：
+   SVG 以 <img src="data:image/svg+xml,..."> 渲染时浏览器按 XML 解析，
+   而 mermaid 的 HTML 标签会在 foreignObject 里输出裸 <br>（<span class="nodeLabel">line1<br>line2</span>）。
+   XML 没有 void element，遇到裸 <br> 整张图直接解析失败（「SVG 图片加载失败」）。
+   这里把所有 HTML void element 自闭合后再编码，彻底修复多行节点标签图不显示的问题。 */
+function mmdSvgWellFormed(svg) {
+  const text = String(svg || "");
+  if (!text) return text;
+  return text.replace(
+    /<(br|hr|img|input|col|area|base|embed|link|meta|param|source|track|wbr)\b([^>]*?)\/?>/gi,
+    (match, tag, rest) => `<${tag}${String(rest || "").replace(/\/\s*$/, "")}/>`
+  );
+}
+
 /* 把 SVG 作为 <img data-url> 插入（不是内联 <svg>）：
    SVG-as-image 是标准隔离机制——内嵌 <style> 不参与全局样式计算、SVG 节点不进 DOM
    （1 个 img 替代几百个 SVG 节点）、滚动 layout 极轻。这是 85 个图滚动卡顿的根治。
@@ -4409,7 +4465,7 @@ function mermaidDarkenSvg(svg) {
    需解析 viewBox 得到设计宽高，设置 img 宽度 = viewBox 宽（height auto 保持比例），
    并受容器 max-width:100% 约束（小图不大，大图不溢出）。 */
 function insertSvgAsImg(div, svg) {
-  svg = mermaidDarkenSvg(svg);   // classDef 的浅色节点压暗（详见上方说明）
+  svg = mmdSvgWellFormed(mermaidDarkenSvg(svg));   // 浅色节点压暗 + 裸 <br> 等自闭合保证 XML 良构
   const m = svg.match(/viewBox=["']([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)["']/);
   const vbW = m ? parseFloat(m[3]) : null;
   const url = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
@@ -4669,19 +4725,54 @@ async function openCodeModal(path, line, view) {
     $("#m-line-badge").textContent = line ? "跳转行 " + line : "";
     $("#m-textarea").value = j.content;
     renderCodeView(j.content, line);
+    fsEnterModal();   // 挂起标签页搜索会话，弹窗内搜索与弹窗外完全隔离
     $("#modal-mask").classList.add("show");
-    if (fsVisible()) fsPositionWidget();   // 搜索条已经在开着 → 挪到弹窗里的位置
     $("#m-back").style.display = "none";
     setModalDefbar(null);
     if (line) requestAnimationFrame(() => scrollCodeToLine(line));
-    // view.branch：按指定 git 版本（分支）打开 —— 仓库链接里带 ref 时用
-    const wantBranch = view && view.branch;
-    await loadGitMeta(path, { skipAuto: !!wantBranch });
-    if (wantBranch) {
+    // view.branch / view.commit：仓库链接携带的分支或锁定提交（锁定提交绝不当成分支名处理）
+    const rawBranch = (view && view.branch) || null;
+    const rawCommit = (view && view.commit) || null;
+    const meta = await loadGitMeta(path, {
+      skipAuto: !!(rawBranch || rawCommit),
+      branch: rawBranch,
+      commit: rawCommit,
+    });
+    const branches = (meta && meta.branches) || [];
+    const looksLikeCommit = !!rawBranch && !branches.includes(rawBranch) && /^[0-9a-f]{7,40}$/i.test(rawBranch);
+    const wantCommit = rawCommit || (looksLikeCommit ? rawBranch : null);
+    const wantBranch = rawBranch && !looksLikeCommit ? rawBranch : null;
+    if (wantCommit) {
+      // 锁定提交：选中包含该提交的分支（若仅存在于远端也已补进下拉），再加载该提交版本的文件与 diff
+      const bsel = $("#m-branch");
+      const cbs = (meta && Array.isArray(meta.commit_branches)) ? meta.commit_branches : [];
+      if (bsel && cbs.length) {
+        const picked = cbs[0];
+        if (![...bsel.options].some(o => o.value === picked)) {
+          const opt = document.createElement("option");
+          opt.value = picked; opt.textContent = picked;
+          bsel.appendChild(opt);
+        }
+        bsel.value = picked;
+        modalState._viewBranch = picked;
+      }
+      const csel = $("#m-commit");
+      if (csel) {
+        let idx = [...csel.options].findIndex(o => o.value === wantCommit || o.value.startsWith(wantCommit));
+        if (idx < 0) {
+          const opt = document.createElement("option");
+          opt.value = wantCommit; opt.textContent = wantCommit.slice(0, 7) + " (链接锁定提交)";
+          csel.appendChild(opt);
+          idx = csel.options.length - 1;
+        }
+        csel.selectedIndex = idx;
+        await onCommitChange();
+      }
+    } else if (wantBranch) {
       const sel = $("#m-branch");
       if (sel && [...sel.options].some(o => o.value === wantBranch)) {
         sel.value = wantBranch;
-        await onBranchChange();
+        await onBranchChange({ remember: false });
       }
     }
   } catch (e) {
@@ -4690,21 +4781,24 @@ async function openCodeModal(path, line, view) {
 }
 
 /* 加载文件所属仓库的分支 + 最近提交，填充下拉 */
-async function loadGitMeta(path, { skipAuto = false } = {}) {
+async function loadGitMeta(path, { skipAuto = false, branch = null, commit = null } = {}) {
   const bar = $("#m-gitbar");
   const seq = modalState._branchSeq || 0;
   try {
-    const j = await api("/api/git/meta?path=" + encodeURIComponent(path));
-    if (modalState.path !== path || (modalState._branchSeq || 0) !== seq) return;   // 已跳走/已切换，丢弃过期响应
+    let url = "/api/git/meta?path=" + encodeURIComponent(path);
+    if (branch) url += "&branch=" + encodeURIComponent(branch);
+    if (commit) url += "&commit=" + encodeURIComponent(commit);
+    const j = await api(url);
+    if (modalState.path !== path || (modalState._branchSeq || 0) !== seq) return null;   // 已跳走/已切换，丢弃过期响应
     if (j.repo === null || !j.branches.length) {
       bar.style.display = "none";
-      return;
+      return null;
     }
-    modalState.git = { branches: j.branches, current: j.current, commits: j.commits, repo: j.repo };
+    modalState.git = { branches: j.branches, current: j.current, commits: j.commits, repo: j.repo, repoGroup: j.repo_group || "" };
     bar.style.display = "";
-    // 默认选中分支 = 记忆分支（存在时），否则本地分支；记忆分支 ≠ 本地分支时打开即加载其内容
-    const def = getDefaultBranch(j.repo);
-    const eff = (def && j.branches.includes(def)) ? def : j.current;
+    // 默认选中分支 = 记忆分支（同仓库或同模块组，存在时），否则本地分支；记忆分支 ≠ 本地分支时打开即加载其内容
+    const def = getDefaultBranch(j.repo, j.repo_group);
+    const eff = (!skipAuto && def && j.branches.includes(def)) ? def : j.current;
     $("#m-branch").innerHTML = j.branches
       .map(b => `<option value="${escapeHtml(b)}"${b === eff ? " selected" : ""}>${escapeHtml(b)}</option>`)
       .join("");
@@ -4714,11 +4808,13 @@ async function loadGitMeta(path, { skipAuto = false } = {}) {
       // 仅全新打开时自动应用；跳转/返回走 restoreModalSelects，不自动触发（避免覆盖跳转带入分支/提交）。
       setTimeout(() => {
         if (modalState.path !== path || (modalState._branchSeq || 0) !== seq) return;
-        onBranchChange();
+        onBranchChange({ remember: false });
       }, 0);
     }
+    return j;
   } catch (e) {
     bar.style.display = "none";
+    return null;
   }
 }
 
@@ -4735,9 +4831,12 @@ function fillCommitSelect(commits, branch, repo) {
 }
 
 /* 分支切换 → 重拉该分支的提交 + 该分支 HEAD 下当前文件的真实内容 */
-async function onBranchChange() {
+async function onBranchChange(opts) {
   const branch = $("#m-branch").value;
-  if (modalState.git && modalState.git.repo) setDefaultBranch(modalState.git.repo, branch);   // 手动切换/自动应用都记住该分支
+  const shouldRemember = !(opts && opts.remember === false);
+  if (shouldRemember && modalState.git && modalState.git.repo) {
+    setDefaultBranch(modalState.git.repo, branch, modalState.git.repoGroup);   // 手动切换 → 记住该分支（同步同模块组）
+  }
   const seq = (modalState._branchSeq || 0) + 1;
   modalState._branchSeq = seq;
   try {
@@ -4757,6 +4856,7 @@ async function onBranchChange() {
       modalState.branchContent = fj.content;
       modalState._viewBranch = branch;
       renderCodeView(fj.content, modalState.line);
+      if (modalState.line) requestAnimationFrame(() => scrollCodeToLine(modalState.line));
       $("#m-gitinfo").style.display = "none";
       toast("已切换到分支 " + branch, "ok");
     } else {
@@ -4798,19 +4898,22 @@ async function onCommitChange() {
     ]);
     const m = j.meta;
     modalState.commit = val;
-    modalState.commitContent = null;
+    modalState.commitContent = fj && fj.content != null ? fj.content : null;
     if (!j.hunks || !j.hunks.length) {
-      // 该提交未改此文件：保持当前视图，只提示
+      // 该提交未改此文件（或 merge 无改动）：仍必须渲染该提交版本自身的文件与行号，绝不回退工作区副本
       modalState.diffHunks = null;
       modalState.diffMeta = null;
       modalState.gitinfoHtml = gitInfoHtml(m, 0, 0, "⚠ 此提交未修改该文件");
       setModalGitInfo(modalState.gitinfoHtml);
-      renderCodeView(modalState.branchContent || modalState.content, modalState.line);
+      const showText = modalState.commitContent != null
+        ? modalState.commitContent
+        : (modalState.branchContent || modalState.content);
+      renderCodeView(showText, modalState.line);
+      if (modalState.line) requestAnimationFrame(() => scrollCodeToLine(modalState.line));
       return;
     }
     let added = 0, removed = 0;
     j.hunks.forEach(h => h.lines.forEach(l => { if (l.type === "+") added++; else if (l.type === "-") removed++; }));
-    modalState.commitContent = fj ? fj.content : null;
     // 改动块记进状态：跳转/返回时才能重画 diff 视图
     modalState.diffHunks = j.hunks;
     modalState.diffMeta = j.meta;
@@ -4819,7 +4922,8 @@ async function onCommitChange() {
     // 完整文件 + 改动标记视图
     // fileLines 为 null = 取不到该提交的文件内容 → 只渲染改动块（见 renderFileWithDiff）
     const fileLines = fj ? fj.content.split("\n") : null;
-    renderFileWithDiff(fileLines, j.hunks, j.meta);
+    renderFileWithDiff(fileLines, j.hunks, j.meta, null, null, modalState.line);
+    if (modalState.line) requestAnimationFrame(() => scrollCodeToLine(modalState.line));
   } catch (e) {
     toast("加载提交改动失败: " + e.message, "err");
   }
@@ -4963,7 +5067,7 @@ function syncVWrapWidth(scroll, wrap, vs) {
 /* 完整文件 + 改动标记视图：
    以该提交版本的完整文件为底（含行号 + 语法高亮），叠加本次提交的改动——
    新增行绿底、删除行红底删除线（内联在原位置）、改动块上下文灰底。 */
-function renderFileWithDiff(fileLines, hunks, meta, container, path) {
+function renderFileWithDiff(fileLines, hunks, meta, container, path, hlLine) {
   const scroll = container || $("#m-scroll");
   // 构建行序列：{no, kind: plain|add|del|ctx, text}（no=行号；del 行显示旧行号）
   const rows = [];
@@ -4999,7 +5103,7 @@ function renderFileWithDiff(fileLines, hunks, meta, container, path) {
   } catch (e) {
     hl = rows.map(r => escapeHtml(r.text));
   }
-  renderRows(rows, hl, null, scroll);
+  renderRows(rows, hl, hlLine || null, scroll);
 }
 
 /* 文件视图：整文件行号 + 语法高亮（默认 / 未选提交时） */
@@ -5306,8 +5410,8 @@ function fmtSize(n) {
 }
 
 function closeModal() {
-  // 搜索作用域在弹窗上时一并关掉（否则高亮留在即将销毁的行上，搜索条也飘在页面上）
-  if (fsState.scope && fsState.scope.container === $("#m-scroll")) fileSearchClose();
+  // 结束弹窗自己的搜索会话（弹窗内外搜索独立，关弹窗后按需恢复标签页原有搜索）
+  fsLeaveModal();
   $("#modal-mask").classList.remove("show");
   modalState = { path: null, line: null, content: "", git: null, branchContent: null, commit: null, commitContent: null, _branchSeq: 0, _backStack: [], _viewBranch: null, lines: 0, size: 0, _defbar: null };
   $("#m-back").style.display = "none";
@@ -5322,7 +5426,7 @@ function closeModal() {
   scroll.classList.remove("vscroll");
   const wrap = scroll.querySelector(".v-wrap");
   if (wrap) wrap.remove();
-  fsPositionWidget();   // 弹窗没了 → 搜索条回到页面右上角（别停在弹窗里的位置）
+  fsRestoreTabAfterModal();   // 弹窗销毁后再把搜索条恢复到标签页作用域（若打开弹窗前开着）
 }
 
 
@@ -5870,7 +5974,7 @@ function renderModalView(opts) {
     // 提交视图：整份文件 + 该提交的改动标记（红删绿增）。
     // hunks 存在状态里才画得出来 —— 跳转/返回后没带 hunks 就只剩纯文本，
     // 表现为「原本显示 diff，跳一下（或返回）diff 就没了」。
-    renderFileWithDiff(st.commitContent.split("\n"), st.diffHunks, st.diffMeta);
+    renderFileWithDiff(st.commitContent.split("\n"), st.diffHunks, st.diffMeta, null, null, st.line);
   } else {
     renderCodeView(text, st.line);
   }
@@ -6224,23 +6328,34 @@ function loadExpanded() {
 }
 
 /* ================= 代码弹窗/标签页「默认打开分支」记忆 ================= */
-const DEFAULT_BRANCH_KEY = "mdreader.defaultBranch.v1";   // {repo: branch} 按仓库记忆用户手动切换过的分支
+const DEFAULT_BRANCH_KEY = "mdreader.defaultBranch.v1";   // {repo: branch, "@<group>": branch} 按仓库及同模块组记忆用户手动切换过的分支
 
-function getDefaultBranch(repo) {
+function _branchGroupKey(repoGroup) {
+  const g = String(repoGroup || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return g ? "@" + g : "";
+}
+
+function getDefaultBranch(repo, repoGroup) {
   try {
     const d = JSON.parse(localStorage.getItem(DEFAULT_BRANCH_KEY) || "null");
-    if (d && typeof d === "object" && repo && typeof d[repo] === "string" && d[repo]) return d[repo];
+    if (d && typeof d === "object") {
+      if (repo && typeof d[repo] === "string" && d[repo]) return d[repo];
+      const gk = _branchGroupKey(repoGroup);
+      if (gk && typeof d[gk] === "string" && d[gk]) return d[gk];
+    }
   } catch (e) { /* 坏数据返回 null */ }
   return null;
 }
 
-function setDefaultBranch(repo, branch) {
+function setDefaultBranch(repo, branch, repoGroup) {
   if (!repo || typeof branch !== "string" || !branch) return;
   try {
     let d = {};
     try { d = JSON.parse(localStorage.getItem(DEFAULT_BRANCH_KEY) || "{}") || {}; } catch (e) { d = {}; }
     if (typeof d !== "object") d = {};
     d[repo] = branch;
+    const gk = _branchGroupKey(repoGroup);
+    if (gk) d[gk] = branch;
     localStorage.setItem(DEFAULT_BRANCH_KEY, JSON.stringify(d));
   } catch (e) { /* 存储不可用静默 */ }
 }
@@ -6480,6 +6595,19 @@ async function renderTreeDir(container, dirPath, depth) {
   try {
     entries = await loadTree(dirPath);
   } catch (e) {
+    // 已删除目录仍留在 persisted expanded 集合里：静默剪枝并落盘，避免每次打开都重复报红
+    if (dirPath) {
+      let pruned = false;
+      const prefix = dirPath + "/";
+      for (const p of Array.from(expanded)) {
+        if (p === dirPath || p.startsWith(prefix)) {
+          expanded.delete(p);
+          pruned = true;
+        }
+      }
+      if (pruned) saveExpanded();
+      return;
+    }
     container.innerHTML += `<div class="tree-item" style="color:var(--red)">加载失败: ${escapeHtml(e.message)}</div>`;
     return;
   }
@@ -6997,6 +7125,65 @@ function escapeHtml(s) {
    高亮标在「目标文本」上（不是整行）：代码视图用浏览器原生 Custom Highlight API。 */
 const fsState = { q: "", matches: [], idx: -1, opts: { cs: false, word: false, re: false },
                    scope: null, rowSpans: null, curRow: -1 };
+// 弹窗内外搜索独立：打开代码弹窗时暂存标签页的搜索状态，关弹窗时清掉弹窗搜索并还原标签页会话
+let _fsTabSnap = null;
+
+function _fsSyncOptButtons() {
+  const map = { cs: "#fs-cs", word: "#fs-word", re: "#fs-re" };
+  for (const [k, sel] of Object.entries(map)) {
+    const b = $(sel);
+    if (b) b.classList.toggle("on", !!fsState.opts[k]);
+  }
+}
+
+function fsEnterModal() {
+  if (_fsTabSnap) return;   // 已在弹窗会话内（如弹窗内二次跳转），保持最初保存的标签页会话
+  const wasOpen = fsVisible();
+  const inp = $("#fs-input");
+  _fsTabSnap = {
+    open: wasOpen,
+    q: wasOpen ? (inp ? inp.value : fsState.q) : "",
+    ranQ: fsState.q || "",
+    opts: { ...fsState.opts },
+  };
+  // 隐藏标签页的搜索条，给弹窗一个干净的独立会话
+  if (wasOpen) {
+    $("#file-search").style.display = "none";
+  }
+  fsClearHighlights();
+  fsState.q = ""; fsState.matches = []; fsState.idx = -1;
+  fsState.scope = null; fsState.rowSpans = null; fsState.curRow = -1;
+  if (inp) inp.value = "";
+  const c = $("#fs-count");
+  if (c) c.textContent = "";
+}
+
+function fsLeaveModal() {
+  // 清掉弹窗内产生的搜索高亮与状态，不让弹窗搜索带出到标签页
+  fsClearHighlights();
+  $("#file-search").style.display = "none";
+  fsState.q = ""; fsState.matches = []; fsState.idx = -1;
+  fsState.scope = null; fsState.rowSpans = null; fsState.curRow = -1;
+  const inp = $("#fs-input");
+  if (inp) inp.value = "";
+  const c = $("#fs-count");
+  if (c) c.textContent = "";
+}
+
+function fsRestoreTabAfterModal() {
+  const snap = _fsTabSnap;
+  _fsTabSnap = null;
+  fsPositionWidget();
+  if (!snap) return;
+  fsState.opts = { ...snap.opts };
+  _fsSyncOptButtons();
+  if (snap.open) {
+    $("#file-search").style.display = "flex";
+    const inp = $("#fs-input");
+    if (inp) inp.value = snap.q || "";
+    if (snap.ranQ) fileSearchRun(snap.ranQ);
+  }
+}
 
 /* 代码视图的命中高亮：用浏览器原生的 Custom Highlight API 画在「目标文本」上，
    和 md 正文里的 <mark> 一个思路（标目标，不标整行）。
@@ -9046,6 +9233,25 @@ function initTheme() {
   initTheme();       // 明暗主题（须在首次渲染前，避免闪白）
   loadExpanded();   // 恢复展开状态（renderTree 前）
   initTreeResizer();  // 恢复目录树宽度 + 绑定拖拽分隔条
+
+  // 用户手动滚动（滚轮 / 触控 / 拖拽滚动条 pointerdown / 方向键）立即终止待执行的滚动位置恢复，
+  // 避免拖拽滚动条时在异步 mermaid 加载窗口里被强行拉回旧位置
+  const _cancelPendingRestore = () => { _pendingRestore = null; };
+  const _contentEl = $("#content");
+  if (_contentEl) {
+    _contentEl.addEventListener("wheel", _cancelPendingRestore, { passive: true });
+    _contentEl.addEventListener("touchstart", _cancelPendingRestore, { passive: true });
+    _contentEl.addEventListener("pointerdown", _cancelPendingRestore, { passive: true });
+  }
+  window.addEventListener("keydown", (e) => {
+    if (_pendingRestore && ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) {
+      _pendingRestore = null;
+    }
+  }, { passive: true });
+  // 刷新或关闭页面前同步落盘当前阅读滚动位置与目录树状态
+  const _flushReadingState = () => { saveActiveTabScroll(); saveState(); saveExpanded(); };
+  window.addEventListener("beforeunload", _flushReadingState);
+  window.addEventListener("pagehide", _flushReadingState);
 
   await renderTree();
   if (curTabs().length) { renderActiveTab(); return; }
