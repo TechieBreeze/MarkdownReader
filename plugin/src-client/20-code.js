@@ -296,9 +296,15 @@ function textHash(value) {
   return hash.toString(16)
 }
 
-function highlightLinesCached(content, lang) {
+function highlightLinesCached(content, lang, hljsReady) {
   const text = String(content == null ? '' : content)
-  const key = `${lang || ''}\u0000${text.length}\u0000${textHash(text)}`
+  // The key MUST know whether the highlighter was available: the library is
+  // loaded by the host page and can arrive AFTER the first render. Without
+  // the flag the "no hljs yet" result (plain escaped text) was cached under
+  // the same key and the file stayed unhighlighted - and a type reference
+  // that the highlighter does not mark is not a jump target, so Ctrl+click
+  // answered 「未找到定义」 for a class that is right there (user: 2026-12-01).
+  const key = `${lang || ''}\u0000${hljsReady ? '1' : '0'}\u0000${text.length}\u0000${textHash(text)}`
   const hit = highlightCache.get(key)
   if (hit) {
     // LRU：命中后挪到末尾
@@ -986,7 +992,7 @@ function CodeBody(props) {
     [rows],
   )
   const hljsReady = typeof window !== 'undefined' && !!window.hljs
-  const hlLines = React.useMemo(() => highlightLinesCached(joinedText, lang), [joinedText, lang, hljsReady])
+  const hlLines = React.useMemo(() => highlightLinesCached(joinedText, lang, hljsReady), [joinedText, lang, hljsReady])
   // Jump target: match by file line number, preferring real rows over deleted
   // diff rows (deleted rows carry the OLD line number and are struck through, so
   // they may be scrolled to but are never marked as "the jumped line"). A line
@@ -1257,19 +1263,21 @@ function CodeView(props) {
 
   const { rows, diffMode } = useCodeRows(view, workspaceContent)
   // Text + git version that the jump request must carry: exactly what is
-  // rendered (commit version in a diff view, branch version in a branch view,
-  // workspace content otherwise).
+  // rendered. A commit view renders the file AT that commit - with or without
+  // diff rows (a merge commit has none) - so the request carries the commit,
+  // never the branch: resolving against the branch read the target file from
+  // a branch the clone may not even have, and answered 「未找到定义」 for a
+  // class that is right there (user: 2026-12-01).
   const defText = React.useMemo(
     () =>
-      diffMode && Array.isArray(view.fileLines)
+      view.commit && Array.isArray(view.fileLines)
         ? view.fileLines.join('\n')
         : view.branchContent != null
           ? String(view.branchContent)
           : workspaceContent,
-    [diffMode, view.fileLines, view.branchContent, workspaceContent],
+    [view.commit, view.fileLines, view.branchContent, workspaceContent],
   )
-  // A commit only counts as the rendered version when its diff rows are shown.
-  const defView = view.commit && diffMode ? { commit: view.commit } : view.branchContent != null ? { branch: view.branch } : null
+  const defView = view.commit ? { commit: view.commit } : view.branchContent != null ? { branch: view.branch } : null
   const defSourceRef = React.useRef({})
   defSourceRef.current = {
     path: tab.path,

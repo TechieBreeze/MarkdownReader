@@ -28,12 +28,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { startHost } from './host-fixture.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..')
 const SRC = path.join(ROOT, 'plugin', 'src-client')
 const REACT = path.join(ROOT, 'work', 'tmp-react', 'node_modules')
-const HOST = (process.env.HOST_BASE || 'http://127.0.0.1:54258').replace(/\/markdown-reader\/?$/, '')
+const HOST = (process.env.HOST_BASE || 'http://127.0.0.1:8799').replace(/\/markdown-reader\/?$/, '')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 let failures = 0
@@ -143,8 +144,8 @@ const server = http.createServer((req, res) => {
     return
   }
   const proxy = http.request(
-    `${HOST}${req.url}`,
-    { method: req.method, headers: { ...req.headers, host: '127.0.0.1:54258' } },
+    `${hostBase}${req.url}`,
+    { method: req.method, headers: { ...req.headers, host: new URL(hostBase).host } },
     (upstream) => {
       res.writeHead(upstream.statusCode || 502, upstream.headers)
       upstream.pipe(res)
@@ -159,9 +160,13 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const port = server.address().port
 
+const hostFixture = await startHost()
+const hostBase = hostFixture.base
+
 const chrome = findChrome()
 if (!chrome) {
   console.log('SKIP: no Chromium binary found (set CHROME_PATH)')
+  hostFixture.stop()
   server.close()
   process.exit(0)
 }
@@ -257,14 +262,26 @@ try {
 }
 
 console.log('\n[1] the branch of a pinned commit')
+// The branches that contain each commit (the Host is the source of truth -
+// the checkout moves on, so the expected branch is a set, not a name).
+const containsOf = {}
+for (const [name, scenario] of Object.entries(SCENARIOS)) {
+  const res = await fetch(`${hostBase}/api/git/meta?path=${encodeURIComponent(FILE)}&commit=${scenario.refCommit}`)
+  const json = await res.json().catch(() => ({}))
+  containsOf[name] = Array.isArray(json.contains) ? json.contains : []
+}
+console.log(`  the containing branches: ${JSON.stringify(containsOf)}`)
+
 for (const [name, scenario] of Object.entries(SCENARIOS)) {
   const out = results[name]
   if (!out) {
     check(`[${name}] the popup reported something`, false, 'no report')
     continue
   }
-  check(`[${name}] the branch is the one that contains the commit`, out.branch === scenario.branch, out.branch)
-  check(`[${name}] the branch is in the dropdown`, out.branchOptions.includes(scenario.branch), JSON.stringify(out.branchOptions))
+  // The branch has to CONTAIN the pinned commit - which branch of them is
+  // shown depends on the checkout (the user pulls new dev branches).
+  check(`[${name}] the branch is one that contains the commit`, containsOf[name].includes(out.branch), `${out.branch} ∉ ${JSON.stringify(containsOf[name])}`)
+  check(`[${name}] the branch is in the dropdown`, out.branchOptions.includes(out.branch), JSON.stringify(out.branchOptions))
   check(`[${name}] the commit dropdown shows the pinned commit`, out.commit === scenario.refCommit, out.commit)
 }
 check('the CK and the TH link show DIFFERENT branches', results.th && results.ck && results.th.branch !== results.ck.branch, `${results.th && results.th.branch} vs ${results.ck && results.ck.branch}`)
@@ -289,3 +306,4 @@ check('a merge commit is diffed against its first parent', /--first-parent/.test
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall popup branch checks passed')
 if (failures) process.exitCode = 1
+hostFixture.stop()

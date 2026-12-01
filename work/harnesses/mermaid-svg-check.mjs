@@ -28,11 +28,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { startHost } from './host-fixture.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..')
 const SRC = path.join(ROOT, 'plugin', 'src-client')
-const HOST = (process.env.HOST_BASE || 'http://127.0.0.1:54258').replace(/\/markdown-reader\/?$/, '')
+const HOST = (process.env.HOST_BASE || 'http://127.0.0.1:8799').replace(/\/markdown-reader\/?$/, '')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 let failures = 0
@@ -156,10 +157,12 @@ const server = http.createServer((req, res) => {
     return
   }
   if (url.pathname.startsWith('/markdown-reader/')) {
-    // the plugin route of the live Host (the 3.3 MB mermaid library lives there)
+    // the plugin route of the standalone Host (the 3.3 MB mermaid library lives
+    // there). The standalone Host serves the plugin routes at its ROOT, so the
+    // prefix is stripped.
     const proxy = http.request(
-      `${HOST}${req.url}`,
-      { method: req.method, headers: { ...req.headers, host: '127.0.0.1:54258' } },
+      `${hostBase}${req.url.replace(/^\/markdown-reader/, '')}`,
+      { method: req.method, headers: { ...req.headers, host: new URL(hostBase).host } },
       (upstream) => {
         res.writeHead(upstream.statusCode || 502, upstream.headers)
         upstream.pipe(res)
@@ -178,9 +181,16 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const port = server.address().port
 
+// The standalone Host serves the CURRENT plugin/lib sources (the app's port
+// changes with every restart, and the app would keep the old code until the
+// plugin is reloaded).
+const hostFixture = await startHost()
+const hostBase = hostFixture.base
+
 const chrome = findChrome()
 if (!chrome) {
   console.log('SKIP: no Chromium binary found (set CHROME_PATH)')
+  hostFixture.stop()
   server.close()
   process.exit(0)
 }
@@ -285,6 +295,7 @@ try {
     /* gone */
   }
   fs.rmSync(profile, { recursive: true, force: true })
+  hostFixture.stop()
   server.close()
 }
 

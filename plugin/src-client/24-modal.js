@@ -332,7 +332,12 @@ function CodeModalInner(props) {
         ? String(gitView.branchContent)
         : workspaceContent
   const defView =
-    gitView.commit && diffMode
+    // The displayed text is the COMMIT's file whenever a commit is shown -
+    // with or without diff hunks (a merge commit has none). The jump has to
+    // be resolved in THAT context; sending the branch instead made the Host
+    // read the target file from the branch and answer 「未找到定义」 for a
+    // class that is right there (user: 2026-12-01).
+    gitView.commit
       ? { commit: gitView.commit }
       : gitView.branchContent != null
         ? { branch: gitView.branch }

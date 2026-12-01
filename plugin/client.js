@@ -18,7 +18,7 @@
     'use strict';
     const React = require('react');
     const h = React.createElement;
-    const BUILD_ID = "b4c9fee861fd";
+    const BUILD_ID = "e1a5b613e846";
     let __slots = null;
     // A broken slice must degrade the READER, not the application, so the
     // slices run inside a guarded IIFE and the module still loads.
@@ -2701,9 +2701,9 @@ hash = Math.imul(hash, 16777619) >>> 0
 }
 return hash.toString(16)
 }
-function highlightLinesCached(content, lang) {
+function highlightLinesCached(content, lang, hljsReady) {
 const text = String(content == null ? '' : content)
-const key = `${lang || ''}\u0000${text.length}\u0000${textHash(text)}`
+const key = `${lang || ''}\u0000${hljsReady ? '1' : '0'}\u0000${text.length}\u0000${textHash(text)}`
 const hit = highlightCache.get(key)
 if (hit) {
 highlightCache.delete(key)
@@ -3187,7 +3187,7 @@ const joinedText = React.useMemo(
 [rows],
 )
 const hljsReady = typeof window !== 'undefined' && !!window.hljs
-const hlLines = React.useMemo(() => highlightLinesCached(joinedText, lang), [joinedText, lang, hljsReady])
+const hlLines = React.useMemo(() => highlightLinesCached(joinedText, lang, hljsReady), [joinedText, lang, hljsReady])
 const jumpTarget = React.useMemo(() => {
 const line = Number(targetLine) || 0
 if (line <= 0) return { index: -1, hit: -1 }
@@ -3409,14 +3409,14 @@ const viewRef = React.useRef(null)
 const { rows, diffMode } = useCodeRows(view, workspaceContent)
 const defText = React.useMemo(
 () =>
-diffMode && Array.isArray(view.fileLines)
+view.commit && Array.isArray(view.fileLines)
 ? view.fileLines.join('\n')
 : view.branchContent != null
 ? String(view.branchContent)
 : workspaceContent,
-[diffMode, view.fileLines, view.branchContent, workspaceContent],
+[view.commit, view.fileLines, view.branchContent, workspaceContent],
 )
-const defView = view.commit && diffMode ? { commit: view.commit } : view.branchContent != null ? { branch: view.branch } : null
+const defView = view.commit ? { commit: view.commit } : view.branchContent != null ? { branch: view.branch } : null
 const defSourceRef = React.useRef({})
 defSourceRef.current = {
 path: tab.path,
@@ -3999,7 +3999,7 @@ gitView.commit && Array.isArray(gitView.fileLines)
 ? String(gitView.branchContent)
 : workspaceContent
 const defView =
-gitView.commit && diffMode
+gitView.commit
 ? { commit: gitView.commit }
 : gitView.branchContent != null
 ? { branch: gitView.branch }

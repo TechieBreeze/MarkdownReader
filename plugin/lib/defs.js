@@ -244,20 +244,42 @@ function relOf(state, abs) {
 
 /* -------------------------------------------------------------- git access */
 
+/**
+ * The revisions to try for a view ref.
+ *
+ * A branch that only exists on the remote has NO local ref (`ck_test2.0`),
+ * but the clone usually has the remote-tracking one (`origin/ck_test2.0`).
+ * Without that fallback every definition lookup in such a branch failed with
+ * 「未找到定义」 - the file was read from the branch, and the branch could not
+ * be read (user: 「找不到 WechatCustomerMapper 的定义，没法 ctrl+点击跳转」,
+ * 2026-12-01).
+ */
+function revCandidates(rev) {
+  const name = String(rev == null ? '' : rev).trim()
+  if (!name) return []
+  // A commit hash and a rev expression have no remote-tracking twin.
+  if (/^[0-9a-f]{7,40}$/i.test(name)) return [name]
+  if (name.includes('~') || name.includes('^')) return [name]
+  return [name, `origin/${name}`]
+}
+
 function gitShowFile(repoAbs, rev, repoRel) {
   const key = `${repoAbs}\u0000${rev}\u0000${repoRel}`
   const hit = cache.gitBlob.get(key)
   if (hit && now() - hit.at < REPO_TTL) return hit.content
   let content = null
-  try {
-    content = execFileSync('git', ['-C', repoAbs, 'cat-file', 'blob', `${rev}:${repoRel}`], {
-      timeout: 30000,
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-      encoding: 'utf8',
-    })
-  } catch {
-    content = null
+  for (const candidate of revCandidates(rev)) {
+    try {
+      content = execFileSync('git', ['-C', repoAbs, 'cat-file', 'blob', `${candidate}:${repoRel}`], {
+        timeout: 30000,
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+        encoding: 'utf8',
+      })
+      break
+    } catch {
+      content = null
+    }
   }
   if (cache.gitBlob.size > 256) cache.gitBlob.clear()
   cache.gitBlob.set(key, { at: now(), content })
@@ -269,16 +291,19 @@ function gitTreeFiles(repoAbs, rev) {
   const hit = cache.gitTree.get(key)
   if (hit && now() - hit.at < REPO_TTL) return hit.files
   let files = []
-  try {
-    const out = execFileSync('git', ['-C', repoAbs, 'ls-tree', '-r', '--name-only', rev], {
-      timeout: 30000,
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-      encoding: 'utf8',
-    })
-    files = String(out).split(/\r?\n/).filter(Boolean)
-  } catch {
-    files = []
+  for (const candidate of revCandidates(rev)) {
+    try {
+      const out = execFileSync('git', ['-C', repoAbs, 'ls-tree', '-r', '--name-only', candidate], {
+        timeout: 30000,
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+        encoding: 'utf8',
+      })
+      files = String(out).split(/\r?\n/).filter(Boolean)
+      break
+    } catch {
+      files = []
+    }
   }
   cache.gitTree.set(key, { at: now(), files })
   return files
